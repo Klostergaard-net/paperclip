@@ -251,6 +251,31 @@ describe("native runner file handoff", () => {
     }
   });
 
+  it("moves a stray regular file out of the staging root, unread, instead of failing the wake", async () => {
+    const root = await mkdtemp(path.join(temporaryRoot, "empty-wake-stray-"));
+    try {
+      const previous = await stageNativeRunnerAttachmentBytes({ workspaceRoot: root, body: Buffer.from("previous attachment") });
+      await previous.cleanup();
+      const inbound = path.join(root, ".paperclip-inbound");
+      const directories = await readdir(inbound);
+      await writeFile(path.join(inbound, "agent mockup.html"), "bytes an agent saved here");
+
+      const wake = await stageEmptyWake(root);
+      expect(wake.attachments).toEqual([]);
+      await wake.cleanup();
+
+      await expect(readdir(inbound)).resolves.toEqual(directories);
+      const strayRoot = path.join(root, ".paperclip-inbound-stray");
+      const strays = await readdir(strayRoot);
+      expect(strays).toHaveLength(1);
+      expect(strays[0]).toMatch(/^[0-9]+-[0-9a-f-]{36}-agent_mockup\.html$/u);
+      await expect(readFile(path.join(strayRoot, strays[0]!), "utf8"))
+        .resolves.toBe("bytes an agent saved here");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(["root-file", "root-symlink", "entry-symlink"] as const)(
     "rejects unsafe %s staging on an empty wake without changing outside bytes",
     async (kind) => {

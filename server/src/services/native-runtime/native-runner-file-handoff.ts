@@ -10,6 +10,7 @@ import {
   opendir,
   readlink,
   realpath,
+  rename,
 } from "node:fs/promises";
 import path from "node:path";
 
@@ -489,6 +490,43 @@ async function ensurePrivateStagingDirectory(
   return cursor;
 }
 
+/**
+ * Moves a stray regular file out of the staging root into the sibling
+ * `.paperclip-inbound-stray` directory of the same workspace. The file is
+ * renamed, never opened, so its bytes are neither read nor changed, and a
+ * rename does not follow a symlink that replaces the file meanwhile.
+ */
+async function setAsideStagingRootStrayFile(
+  workspaceRoot: string,
+  stagingRoot: string,
+  name: string,
+): Promise<void> {
+  const source = path.join(stagingRoot, name);
+  const sourceStat = await lstat(source);
+  if (!sourceStat.isFile() || sourceStat.isSymbolicLink()) {
+    throw new Error("paperclip_runner_attachment_staging_residue_denied");
+  }
+  const strayRootPath = path.join(workspaceRoot, ".paperclip-inbound-stray");
+  try {
+    await mkdir(strayRootPath, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const strayRootStat = await lstat(strayRootPath);
+  if (!strayRootStat.isDirectory() || strayRootStat.isSymbolicLink()) {
+    throw new Error("paperclip_runner_attachment_staging_path_denied");
+  }
+  const strayRoot = await realpath(strayRootPath);
+  if (!isWithin(workspaceRoot, strayRoot)) {
+    throw new Error("paperclip_runner_attachment_staging_path_denied");
+  }
+  const safeName = name.replace(/[^A-Za-z0-9._-]/gu, "_").slice(0, 100);
+  await rename(
+    source,
+    path.join(strayRoot, `${Date.now()}-${randomUUID()}-${safeName}`),
+  );
+}
+
 async function scrubNativeRunnerStagingResidue(
   workspaceRoot: string,
   activePaths: ReadonlySet<string>,
@@ -514,7 +552,20 @@ async function scrubNativeRunnerStagingResidue(
   const rootDirectory = await opendir(stagingRoot);
   for await (const runEntry of rootDirectory) {
     if (!runEntry.isDirectory()) {
-      throw new Error("paperclip_runner_attachment_staging_residue_denied");
+      // Klostergaard patch (KLO-PATCHES.md #6): Paperclip never writes a
+      // regular file directly into the staging root, so one found here was
+      // put there by something else in the workspace (seen: an agent saving
+      // a mockup). Move it aside, unread, instead of failing every run in the
+      // workspace. Symlinks and other entry types still fail closed.
+      if (!runEntry.isFile()) {
+        throw new Error("paperclip_runner_attachment_staging_residue_denied");
+      }
+      await setAsideStagingRootStrayFile(
+        workspaceRoot,
+        stagingRoot,
+        runEntry.name,
+      );
+      continue;
     }
     const runDirectoryPath = path.join(stagingRoot, runEntry.name);
     let isForeignDeadOwner = false;
