@@ -115,20 +115,36 @@ export async function hasNativeLocalProcessStop(db: Db, companyId: string, runId
  */
 export async function recordUnidentifiedLocalRunnerStop(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "runtimeMode" | "processPid" | "processGroupId" | "runnerProfileJson">,
-  options: { record: boolean } = { record: true }): Promise<boolean> {
+  options: { record: boolean; provenAbsent?: (input: { runId: string; execution: unknown }) => Promise<boolean> } = { record: true }): Promise<boolean> {
   if (run.runtimeMode !== "native" || run.processPid || run.processGroupId) return false;
   const [latest] = await db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
     isNull(heartbeatRunEvents.sourceEventId),
     inArray(heartbeatRunEvents.eventType, [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, LOCAL_PROCESS_STOPPED]),
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  // Klostergaard patch (KLO-PATCHES.md #7): a settled run that failed before
+  // it requested any launch (seen: attachment staging refused the workspace)
+  // has no launch, identity or stop event at all. Upstream then waits forever
+  // for a stop record nothing can write. Treat it like a requested launch
+  // whose identity was never recorded: the same process-table and
+  // runner-state proof below must still pass before a stop is recorded.
+  // Only a run prepared with the launch-event inventory qualifies: an older
+  // run without those events may have launched, and keeps the upstream gates.
+  let neverLaunched = false;
+  if (latest === undefined && run.runnerProfileJson?.recoveryEventInventoryVersion === 1) {
+    const [settled] = await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).limit(1);
+    neverLaunched = !!settled && SETTLED_RUN_STATUSES.includes(settled.status) && settled.finishedAt !== null;
+  }
   // Only the host that requested the launch can inspect its process table.
-  if (latest?.eventType !== PROCESS_START_REQUESTED || latest.payload?.hostname !== os.hostname()) return false;
+  if (!neverLaunched &&
+      (latest?.eventType !== PROCESS_START_REQUESTED || latest.payload?.hostname !== os.hostname())) return false;
   const leases = await db.select({ provider: environmentLeases.provider }).from(environmentLeases)
     .where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
   if (leases.some(lease => lease.provider !== "local")) return false;
-  const { unidentifiedLocalRunnerProvenAbsent } = await import("./native-runtime/native-session-executor.js");
-  if (!await unidentifiedLocalRunnerProvenAbsent({ runId: run.id, execution: run.runnerProfileJson?.nativeExecutionInput })) return false;
+  const provenAbsent = options.provenAbsent
+    ?? (await import("./native-runtime/native-session-executor.js")).unidentifiedLocalRunnerProvenAbsent;
+  if (!await provenAbsent({ runId: run.id, execution: run.runnerProfileJson?.nativeExecutionInput })) return false;
   if (!options.record) return true;
   await appendHeartbeatRunEvent(db, {
     companyId: run.companyId,
@@ -138,7 +154,8 @@ export async function recordUnidentifiedLocalRunnerStop(db: Db, run: Pick<typeof
     stream: "system",
     level: "info",
     message: "Verified that no runner for this run exists on this host and none saved runner state.",
-    payload: { processPid: null, processGroupId: null, processStartedAt: null, basis: "unidentified_runner_absent" },
+    payload: { processPid: null, processGroupId: null, processStartedAt: null,
+      basis: neverLaunched ? "never_launched_runner_absent" : "unidentified_runner_absent" },
   });
   return true;
 }

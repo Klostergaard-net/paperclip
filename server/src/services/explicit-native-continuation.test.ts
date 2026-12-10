@@ -10,7 +10,7 @@ import { issueTreeControlService } from "./issue-tree-control.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import * as nativeExecutor from "./native-runtime/native-session-executor.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { recordNativeLocalProcessStop, hasNativeLocalProcessStop, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
+import { recordNativeLocalProcessStop, recordUnidentifiedLocalRunnerStop, hasNativeLocalProcessStop, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
@@ -118,6 +118,48 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await admitExplicitNativeContinuation({ ...f, db, dryRun: true, reason: "retry_failed_run",
       failedRunId: f.sourceRunId, onBlocked: reason => retryBlocked.push(reason) })).toBeNull();
     expect(retryBlocked).toEqual([retry]);
+  });
+
+  it("records a stop for a settled run that never requested a launch, only after the runner is proven absent", async () => {
+    // Klostergaard patch #7: a run that failed before any launch request has
+    // no process to stop. It must not hold new input forever, but the stop
+    // record still needs the same host proof as an unidentified launch.
+    const f = await seed();
+    await db.update(heartbeatRuns).set({ processPid: null, errorCode: "adapter_failed",
+      runnerProfileJson: { recoveryEventInventoryVersion: 1 } }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
+    const asked: string[] = [];
+    const absent = async (input: { runId: string }) => { asked.push(input.runId); return true; };
+
+    expect(await recordUnidentifiedLocalRunnerStop(db, run, { record: true, provenAbsent: async () => false })).toBe(false);
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.sourceRunId)).toBe(false);
+
+    expect(await recordUnidentifiedLocalRunnerStop(db, run, { record: false, provenAbsent: absent })).toBe(true);
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.sourceRunId)).toBe(false);
+
+    expect(await recordUnidentifiedLocalRunnerStop(db, run, { record: true, provenAbsent: absent })).toBe(true);
+    expect(asked).toEqual([f.sourceRunId, f.sourceRunId]);
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.sourceRunId)).toBe(true);
+    const [stop] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, f.sourceRunId), eq(heartbeatRunEvents.eventType, "native.local_process_stopped")));
+    expect(stop.payload).toMatchObject({ processPid: null, basis: "never_launched_runner_absent" });
+  });
+
+  it.each([
+    { shape: "is still running", change: { status: "running", finishedAt: null }, event: null },
+    { shape: "was prepared before launch events were inventoried", change: { runnerProfileJson: {} }, event: null },
+    { shape: "requested a launch on another host", change: {}, event: "native.process_start_requested" },
+    { shape: "recorded a process identity", change: {}, event: "native.process_identity_recorded" },
+  ])("never records a never-launched stop for a run that $shape", async ({ change, event }) => {
+    const f = await seed();
+    await db.update(heartbeatRuns).set({ processPid: null, errorCode: "adapter_failed",
+      runnerProfileJson: { recoveryEventInventoryVersion: 1 }, ...change }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    if (event) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId,
+      seq: 1, eventType: event, stream: "system", level: "info", message: "launch evidence",
+      payload: { hostname: "another-host" } });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId));
+    expect(await recordUnidentifiedLocalRunnerStop(db, run, { record: true, provenAbsent: async () => true })).toBe(false);
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.sourceRunId)).toBe(false);
   });
 
   it("keeps admission and the complete locked session profile while omitting prompt data", async () => {
