@@ -10,7 +10,7 @@ import { issueTreeControlService } from "./issue-tree-control.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import * as nativeExecutor from "./native-runtime/native-session-executor.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { recordNativeLocalProcessStop, recordUnidentifiedLocalRunnerStop, hasNativeLocalProcessStop, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
+import { recordNativeLocalProcessStop, recordUnidentifiedLocalRunnerStop, recordNeverDispatchedLegacyRunStop, hasNativeLocalProcessStop, PROCESS_START_REQUESTED } from "./native-local-process-stop.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
@@ -118,6 +118,61 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(await admitExplicitNativeContinuation({ ...f, db, dryRun: true, reason: "retry_failed_run",
       failedRunId: f.sourceRunId, onBlocked: reason => retryBlocked.push(reason) })).toBeNull();
     expect(retryBlocked).toEqual([retry]);
+  });
+
+  // Klostergaard patch #8: a legacy local-adapter run settled before it
+  // invoked the adapter never started a process and must not hold new input.
+  async function seedNeverDispatchedLegacyRun(change: Record<string, unknown> = {}) {
+    const f = await seed();
+    await db.update(heartbeatRuns).set({ runtimeMode: "legacy", status: "cancelled", processPid: null,
+      errorCode: "legacy_disposition_repair_suppressed", finishedAt: new Date("2026-09-11T10:00:00Z"),
+      runnerProfileJson: { adapterDispatch: { adapterType: "claude_local" } }, ...change }).where(eq(heartbeatRuns.id, f.sourceRunId));
+    const read = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.sourceRunId)))[0];
+    return { f, read };
+  }
+  const afterGrace = new Date("2026-09-11T10:05:00Z");
+
+  it("records a stop for a legacy local run that settled before it invoked its adapter", async () => {
+    const { f, read } = await seedNeverDispatchedLegacyRun();
+    await appendHeartbeatRunEvent(db, { companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId,
+      eventType: "lifecycle", stream: "system", level: "info", message: "run started" });
+    const [environment] = await db.insert(environments).values({ name: `Released ${f.sourceRunId}`, driver: "sandbox" }).returning();
+    await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.sourceRunId,
+      environmentId: environment.id, provider: "local", status: "expired", leasePolicy: "ephemeral", releasedAt: new Date("2026-09-11T10:00:01Z") });
+
+    expect(await recordNeverDispatchedLegacyRunStop(db, await read(), { record: false, now: afterGrace })).toBe(true);
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.sourceRunId)).toBe(false);
+
+    expect(await recordNeverDispatchedLegacyRunStop(db, await read(), { record: true, now: afterGrace })).toBe(true);
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.sourceRunId)).toBe(true);
+    const [stop] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, f.sourceRunId), eq(heartbeatRunEvents.eventType, "native.local_process_stopped")));
+    expect(stop.payload).toMatchObject({ processPid: null, basis: "legacy_run_never_dispatched" });
+  });
+
+  it.each([
+    { shape: "invoked its adapter", change: {}, event: "adapter.invoke", lease: null, now: afterGrace },
+    { shape: "recorded a process identity", change: {}, event: "native.process_identity_recorded", lease: null, now: afterGrace },
+    { shape: "is still running", change: { status: "running", finishedAt: null }, event: null, lease: null, now: afterGrace },
+    { shape: "settled only seconds ago", change: {}, event: null, lease: null, now: new Date("2026-09-11T10:00:30Z") },
+    { shape: "has a preparer that still holds its lease", change: { controllerLeaseExpiresAt: new Date("2026-09-11T10:30:00Z") }, event: null, lease: null, now: afterGrace },
+    { shape: "uses an adapter that does not announce its launch", change: { runnerProfileJson: { adapterDispatch: { adapterType: "hermes" } } }, event: null, lease: null, now: afterGrace },
+    { shape: "has no recorded adapter", change: { runnerProfileJson: {} }, event: null, lease: null, now: afterGrace },
+    { shape: "kept a provider session", change: { sessionIdAfter: "provider-session" }, event: null, lease: null, now: afterGrace },
+    { shape: "is a native run", change: { runtimeMode: "native" }, event: null, lease: null, now: afterGrace },
+    { shape: "has an unreleased local environment", change: {}, event: null, lease: { provider: "local", releasedAt: null }, now: afterGrace },
+    { shape: "ran in a remote environment", change: {}, event: null, lease: { provider: "daytona", releasedAt: new Date("2026-09-11T10:00:01Z") }, now: afterGrace },
+  ])("never records a never-dispatched stop for a legacy run that $shape", async ({ change, event, lease, now }) => {
+    const { f, read } = await seedNeverDispatchedLegacyRun(change);
+    if (event) await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.sourceRunId, agentId: f.agentId,
+      seq: 1, eventType: event, stream: "system", level: "info", message: "execution evidence", payload: {} });
+    if (lease) {
+      const [environment] = await db.insert(environments).values({ name: `Lease ${f.sourceRunId}`, driver: "sandbox" }).returning();
+      await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.sourceRunId,
+        environmentId: environment.id, status: "active", leasePolicy: "ephemeral", ...lease });
+    }
+    expect(await recordNeverDispatchedLegacyRunStop(db, await read(), { record: true, now })).toBe(false);
+    expect(await hasNativeLocalProcessStop(db, f.companyId, f.sourceRunId)).toBe(false);
   });
 
   it("records a stop for a settled run that never requested a launch, only after the runner is proven absent", async () => {

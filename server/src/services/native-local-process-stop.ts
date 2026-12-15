@@ -160,6 +160,62 @@ export async function recordUnidentifiedLocalRunnerStop(db: Db, run: Pick<typeof
   return true;
 }
 
+// Local adapters that await their "adapter.invoke" event before they spawn
+// the provider process. For these, a run without that event never spawned.
+const INVOKE_EVENT_BEFORE_SPAWN_ADAPTERS = ["claude_local", "codex_local", "gemini_local", "grok_local",
+  "kimi_local", "opencode_local", "pi_local"];
+const NEVER_DISPATCHED_GRACE_MS = 60_000;
+
+/** Klostergaard patch (KLO-PATCHES.md #8): a legacy local-adapter run that
+ * the control plane settled before it invoked the adapter (seen: a follow-up
+ * run cancelled as `legacy_disposition_repair_suppressed`) has no process and
+ * no stop record, so new input waited forever as process_identity_missing.
+ * Record the stop when the run is settled for longer than a grace period, its
+ * preparer no longer holds a lease, it retains no execution evidence of any
+ * kind, and its local leases are released. */
+export async function recordNeverDispatchedLegacyRunStop(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "id" | "companyId" | "agentId" | "runtimeMode" | "processPid" | "processGroupId" | "runnerProfileJson">,
+  options: { record: boolean; now?: Date } = { record: true }): Promise<boolean> {
+  if (run.runtimeMode !== "legacy" || run.processPid || run.processGroupId) return false;
+  const dispatch = run.runnerProfileJson?.adapterDispatch as Record<string, unknown> | undefined;
+  if (typeof dispatch?.adapterType !== "string" ||
+      !INVOKE_EVENT_BEFORE_SPAWN_ADAPTERS.includes(dispatch.adapterType)) return false;
+  const now = options.now ?? new Date();
+  const [current] = await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+    processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId,
+    processStartedAt: heartbeatRuns.processStartedAt, sessionIdAfter: heartbeatRuns.sessionIdAfter,
+    controllerLeaseExpiresAt: heartbeatRuns.controllerLeaseExpiresAt,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))).limit(1);
+  if (!current || !SETTLED_RUN_STATUSES.includes(current.status) || !current.finishedAt ||
+      current.processPid || current.processGroupId || current.processStartedAt || current.sessionIdAfter) return false;
+  // A terminal run's preparer can still be unwinding; wait it out.
+  if (now.getTime() - current.finishedAt.getTime() < NEVER_DISPATCHED_GRACE_MS) return false;
+  if (current.controllerLeaseExpiresAt && current.controllerLeaseExpiresAt > now) return false;
+  const { executionStartedEventPredicate } = await import("./pre-dispatch-execution-evidence.js");
+  const [evidence] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    or(executionStartedEventPredicate(), eq(heartbeatRunEvents.eventType, LOCAL_PROCESS_STOPPED)),
+  )).limit(1);
+  if (evidence) return false;
+  const leases = await db.select({ provider: environmentLeases.provider, releasedAt: environmentLeases.releasedAt,
+    status: environmentLeases.status, cleanupStatus: environmentLeases.cleanupStatus }).from(environmentLeases)
+    .where(and(eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id)));
+  if (leases.some(lease => lease.provider !== "local" || !lease.releasedAt ||
+      lease.status === "pending_cleanup" || lease.cleanupStatus === "failed")) return false;
+  if (!options.record) return true;
+  await appendHeartbeatRunEvent(db, {
+    companyId: run.companyId,
+    runId: run.id,
+    agentId: run.agentId,
+    eventType: LOCAL_PROCESS_STOPPED,
+    stream: "system",
+    level: "info",
+    message: "Verified that this run settled before it invoked its local adapter, so it never started a process.",
+    payload: { processPid: null, processGroupId: null, processStartedAt: null, basis: "legacy_run_never_dispatched" },
+  });
+  return true;
+}
+
 /** A native run that an admission fence refused before it requested any
  * runner launch (a quarantined prior-session cleanup is checked before the
  * provider starts) never had a process: there is nothing to stop. Any launch
