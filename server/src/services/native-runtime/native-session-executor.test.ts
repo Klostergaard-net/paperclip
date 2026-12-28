@@ -4935,6 +4935,24 @@ describe("native provider bootstrap environment", () => {
     });
   });
 
+  it("inherits the host Rust toolchain location, which a per-run HOME would otherwise hide", () => {
+    expect(
+      buildNativeProviderEnvironment(
+        {},
+        {
+          HOME: "/tmp/paperclip-ai-run",
+          RUSTUP_HOME: "/usr/local/rustup",
+          CARGO_HOME: "/usr/local/cargo",
+          RUSTUP_TOOLCHAIN: "must-not-leak",
+        },
+      ),
+    ).toEqual({
+      HOME: "/tmp/paperclip-ai-run",
+      RUSTUP_HOME: "/usr/local/rustup",
+      CARGO_HOME: "/usr/local/cargo",
+    });
+  });
+
   it("lets explicitly configured agent env override host defaults", () => {
     expect(
       buildNativeProviderEnvironment(

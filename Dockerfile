@@ -188,10 +188,52 @@ WORKDIR /app
 RUN echo "cli-tools-epoch: ${CLI_TOOLS_CACHE_EPOCH}" \
   && npm install --global --omit=dev @anthropic-ai/claude-code@2.1.325 @openai/codex@0.169.0 opencode-ai@1.19.5 @google/gemini-cli@0.68.0 @moonshot-ai/kimi-code@2.6.2 \
   && apt-get update \
-  && apt-get install -y --no-install-recommends openssh-client jq procps \
+  && apt-get install -y --no-install-recommends openssh-client procps gcc libc6-dev pkg-config libssl-dev \
   && rm -rf /var/lib/apt/lists/* \
   && mkdir -p /paperclip \
   && chown node:node /paperclip
+
+# Agent build tools (Klostergaard-net patch 9). Agents run project CI locally
+# inside this container, so it carries what that CI pins.
+#
+# jq: trixie ships 1.7; the projects' CI pins 1.8.1. /usr/local/bin precedes
+# /usr/bin on PATH.
+ARG AGENT_JQ_VERSION=1.8.1
+ARG AGENT_JQ_SHA256_AMD64=020468de7539ce70ef1bceaf7cde2e8c4f2ca6c3afb84642aabc5c97d9fc2a0d
+ARG AGENT_JQ_SHA256_ARM64=6bc62f25981328edd3cfcfe6fe51b073f2d7e7710d7ef7fcdac28d4e384fc3d4
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) sha256="$AGENT_JQ_SHA256_AMD64" ;; \
+      arm64) sha256="$AGENT_JQ_SHA256_ARM64" ;; \
+      *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /usr/local/bin/jq "https://github.com/jqlang/jq/releases/download/jq-${AGENT_JQ_VERSION}/jq-linux-${arch}"; \
+    echo "${sha256}  /usr/local/bin/jq" | sha256sum -c -; \
+    chmod 755 /usr/local/bin/jq; \
+    test "$(jq --version)" = "jq-${AGENT_JQ_VERSION}"
+
+# Rust: every run gets a fresh HOME, so a toolchain under $HOME is lost and
+# re-downloaded each run. Keep it at a fixed RUSTUP_HOME/CARGO_HOME, owned by
+# node so cargo can write its registry cache, and export both. The proxies are
+# also linked into /usr/local/bin because deployments may override PATH.
+ARG AGENT_RUST_TOOLCHAIN=1.100.1
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo
+COPY --from=rust-toolchain /usr/local/cargo/bin/rustup /usr/local/cargo/bin/rustup
+RUN set -eux; \
+    for tool in cargo cargo-clippy cargo-fmt clippy-driver rustc rustdoc rustfmt; do \
+      ln -s rustup "/usr/local/cargo/bin/$tool"; \
+    done; \
+    for tool in rustup cargo cargo-clippy cargo-fmt clippy-driver rustc rustdoc rustfmt; do \
+      ln -s "/usr/local/cargo/bin/$tool" "/usr/local/bin/$tool"; \
+    done; \
+    rustup toolchain install "$AGENT_RUST_TOOLCHAIN" --profile minimal -c rustfmt,clippy; \
+    rustup default "$AGENT_RUST_TOOLCHAIN"; \
+    chown -R node:node /usr/local/rustup /usr/local/cargo; \
+    gosu node env HOME=/tmp/agent-rust-check cargo --version; \
+    gosu node env HOME=/tmp/agent-rust-check cargo clippy --version; \
+    rm -rf /tmp/agent-rust-check
 
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh

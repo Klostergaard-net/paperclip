@@ -1011,6 +1011,10 @@ const NATIVE_PROVIDER_HOST_ENV_KEYS = [
   "XDG_CONFIG_HOME",
   "XDG_CACHE_HOME",
   "XDG_DATA_HOME",
+  // The image carries a Rust toolchain at a fixed location. Each run gets a
+  // fresh HOME, so without these rustup finds no toolchain.
+  "RUSTUP_HOME",
+  "CARGO_HOME",
   "SystemRoot",
   "PATHEXT",
 ] as const;
