@@ -235,6 +235,18 @@ RUN set -eux; \
     gosu node env HOME=/tmp/agent-rust-check cargo clippy --version; \
     rm -rf /tmp/agent-rust-check
 
+# Tools the projects' infrastructure checks call (KLO-1825): python venvs,
+# psql, systemd-analyze and shellcheck. A separate layer, so the tool layers
+# above stay cached. The profile script gives the Rust locations to login
+# shells whose environment was cleared; ordinary runs inherit the ENV above.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends python3.13-venv postgresql-client systemd shellcheck; \
+    rm -rf /var/lib/apt/lists/*; \
+    printf '%s\n' 'export RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}"' 'export CARGO_HOME="${CARGO_HOME:-/usr/local/cargo}"' > /etc/profile.d/agent-rust.sh; \
+    python3 -m venv /tmp/agent-venv-check && rm -rf /tmp/agent-venv-check; \
+    psql --version; systemd-analyze --version | head -1; shellcheck --version | head -2
+
 COPY scripts/docker-entrypoint.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/docker-entrypoint.sh
 
